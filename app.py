@@ -1,3 +1,4 @@
+import os
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
@@ -7,10 +8,11 @@ import asyncio
 from concurrent.futures import ThreadPoolExecutor
 import time
 import httpx
+import uvicorn
 
-app = FastAPI(title="DEN YouTube Music API", version="2.0.0")
+app = FastAPI(title="DEN Music Engine", version="3.0.0")
 
-# ── CORS: allow Flutter app from any origin ──────────────────────
+# ── CORS ─────────────────────────────────────────────────────────
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -18,45 +20,38 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# ── YouTube Music client (no API key needed) ──────────────────────
 ytmusic = YTMusic()
-executor = ThreadPoolExecutor(max_workers=4)
-
-# ── Stream URL cache (avoid re-fetching same video) ──────────────
+executor = ThreadPoolExecutor(max_workers=6)
 _url_cache: dict = {}
-CACHE_TTL = 3600  # 1 hour
+CACHE_TTL = 3600 
 
+# ── PIPED INSTANCES (Used if direct extraction is blocked) ───────
+PIPED_INSTANCES = [
+    "https://pipedapi.kavin.rocks",
+    "https://pipedapi.adminforge.de",
+    "https://pipedapi.astre.me",
+    "https://pipedapi.drgns.space",
+    "https://api.piped.privacydev.net",
+]
 
 def _search_ytmusic(query: str, limit: int = 10):
-    """
-    Search using YouTube Music's engine — returns actual songs,
-    not Bhojpuri covers or random regional uploads.
-    """
     try:
         results = ytmusic.search(query, filter="songs", limit=limit)
         songs = []
         for r in results:
-            if r.get("resultType") != "song":
-                continue
+            if r.get("resultType") != "song": continue
             vid_id = r.get("videoId")
-            if not vid_id:
-                continue
-
-            # Best quality thumbnail
+            if not vid_id: continue
+            
             thumbnails = r.get("thumbnails", [])
             thumb = thumbnails[-1]["url"] if thumbnails else ""
-
-            # Artist name(s)
             artists = r.get("artists", [])
             artist_name = ", ".join(a.get("name", "") for a in artists)
-
-            # Duration: "3:45" → seconds
             dur_text = r.get("duration", "0:00") or "0:00"
             try:
                 parts = dur_text.split(":")
                 dur_sec = int(parts[-2]) * 60 + int(parts[-1]) if len(parts) >= 2 else 0
-            except Exception:
-                dur_sec = 0
+            except: dur_sec = 0
 
             songs.append({
                 "id": vid_id,
@@ -69,129 +64,71 @@ def _search_ytmusic(query: str, limit: int = 10):
             })
         return songs
     except Exception as e:
-        print(f"[SEARCH] Error: {e}")
+        print(f"[SEARCH ERROR] {e}")
         return []
 
+def _get_piped(video_id: str):
+    with httpx.Client(timeout=10, follow_redirects=True) as client:
+        for instance in PIPED_INSTANCES:
+            try:
+                r = client.get(f"{instance}/streams/{video_id}")
+                if r.status_code != 200: continue
+                data = r.json()
+                streams = data.get("audioStreams", [])
+                if not streams: continue
+                best = sorted(streams, key=lambda s: s.get("bitrate", 0), reverse=True)[0]
+                return {"url": best.get("url"), "mime": best.get("mimeType", "audio/mp4")}
+            except: continue
+    return None
 
-def _get_stream_info(video_id: str) -> dict:
-    """Extract best audio stream info using yt-dlp with 1hr cache."""
+def _get_stream(video_id: str):
     cached = _url_cache.get(video_id)
-    if cached:
-        info, ts = cached
-        if time.time() - ts < CACHE_TTL:
-            return info
+    if cached and (time.time() - cached[1] < CACHE_TTL): return cached[0]
 
-    ydl_opts = {
-        # Prefer m4a (AAC) — plays on every Android without codec issues.
-        # Fall back to any best audio if m4a isn't available.
-        "format": "bestaudio[ext=m4a]/bestaudio[acodec=aac]/bestaudio",
+    opts = {
+        "format": "bestaudio/best",
         "quiet": True,
         "no_warnings": True,
-        "noplaylist": True,
-        # Use iOS client — most reliable bypass for "Sign in to confirm
-        # you're not a bot" on datacenter IPs. Falls back to android.
-        "extractor_args": {
-            "youtube": {
-                "player_client": ["ios", "android"],
-            }
-        },
+        "extractor_args": {"youtube": {"player_client": ["ios", "android", "web"]}},
     }
     try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            raw = ydl.extract_info(
-                f"https://youtube.com/watch?v={video_id}",
-                download=False,
-            )
-            url  = raw.get("url", "")
-            mime = raw.get("ext", "mp4")
-            if url:
-                result = {"url": url, "mime": f"audio/{mime}"}
-                _url_cache[video_id] = (result, time.time())
-                return result
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            raw = ydl.extract_info(f"https://youtube.com/watch?v={video_id}", download=False)
+            res = {"url": raw["url"], "mime": "audio/mp4"}
+            _url_cache[video_id] = (res, time.time())
+            return res
     except Exception as e:
-        print(f"[STREAM] yt-dlp error for {video_id}: {e}")
-    return {}
-
-
-# ── ENDPOINTS ────────────────────────────────────────────────────
+        print(f"[YTDLP ERROR] {e}. Trying Piped...")
+        res = _get_piped(video_id)
+        if res: _url_cache[video_id] = (res, time.time())
+        return res
 
 @app.get("/")
-async def root():
-    return {"status": "ok", "service": "DEN YouTube Music API", "version": "2.0.0"}
-
-
-@app.get("/ping")
-@app.head("/ping")
-async def ping():
-    """UptimeRobot pings this every 5 min to prevent HF Space sleeping."""
-    return {"pong": True}
-
+def home(): return {"status": "online", "engine": "DEN Music Engine v3"}
 
 @app.get("/search")
-async def search(
-    q: str = Query(..., description="Song name to search"),
-    limit: int = Query(10, ge=1, le=20),
-):
-    """
-    Search YouTube Music. Returns properly ranked songs via ytmusicapi.
-    Much more accurate than raw YouTube search.
-    """
+async def search(q: str, limit: int = 10):
     loop = asyncio.get_event_loop()
     results = await loop.run_in_executor(executor, _search_ytmusic, q, limit)
-    return {"results": results, "query": q}
-
+    return {"results": results}
 
 @app.get("/stream")
-async def stream(
-    request: Request,
-    id: str = Query(..., description="YouTube video ID"),
-    proxy: bool = Query(False, description="Set true to proxy audio bytes through server"),
-):
-    """
-    Audio stream for a YouTube video.
-
-    Default (proxy=false): returns JSON {"url": "..."} — fast but the CDN
-    URL is tied to the server IP, which can cause 403 on the phone.
-
-    With proxy=true: the server fetches the audio from YouTube and streams
-    the bytes directly to the client. Eliminates IP-mismatch 403s entirely.
-    Use this when direct URLs fail.
-    """
+async def stream(id: str, proxy: bool = False):
     loop = asyncio.get_event_loop()
-    info = await loop.run_in_executor(executor, _get_stream_info, id)
-    if not info:
-        raise HTTPException(status_code=404, detail="Could not extract stream URL")
+    info = await loop.run_in_executor(executor, _get_stream, id)
+    if not info: raise HTTPException(status_code=404, detail="Stream not found")
+    
+    if not proxy: return {"url": info["url"], "mime": info["mime"]}
 
-    cdn_url  = info["url"]
-    mime     = info.get("mime", "audio/mp4")
+    # Proxy mode for blocked networks
+    async def _iter():
+        async with httpx.AsyncClient(timeout=20) as client:
+            async with client.stream("GET", info["url"], headers={"User-Agent": "Mozilla/5.0"}) as r:
+                async for chunk in r.aiter_bytes(65536): yield chunk
+    return StreamingResponse(_iter(), media_type=info["mime"])
 
-    if not proxy:
-        return {"url": cdn_url, "id": id, "mime": mime}
+if __name__ == "__main__":
+    # Get port from Render/HF environment or default to 8000
+    port = int(os.environ.get("PORT", 8000))
+    uvicorn.run(app, host="0.0.0.0", port=port)
 
-    # ── Proxy mode: stream bytes through this server ─────────────────
-    # ExoPlayer connects to HF Space (stable HTTPS), HF Space fetches
-    # from YouTube. No IP mismatch → no 403.
-    range_header = request.headers.get("Range", "")
-    req_headers = {
-        "User-Agent": (
-            "Mozilla/5.0 (Linux; Android 11; Pixel 5) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) "
-            "Chrome/120.0.0.0 Mobile Safari/537.36"
-        ),
-    }
-    if range_header:
-        req_headers["Range"] = range_header
-
-    async def _iter(client: httpx.AsyncClient):
-        async with client.stream("GET", cdn_url, headers=req_headers) as resp:
-            async for chunk in resp.aiter_bytes(chunk_size=65536):
-                yield chunk
-
-    client   = httpx.AsyncClient(timeout=30, follow_redirects=True)
-    status   = 206 if range_header else 200
-    return StreamingResponse(
-        _iter(client),
-        status_code=status,
-        media_type=mime,
-        headers={"Accept-Ranges": "bytes"},
-    )
