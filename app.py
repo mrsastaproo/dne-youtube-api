@@ -88,12 +88,12 @@ def _get_stream_info(video_id: str) -> dict:
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
-        "http_headers": {
-            "User-Agent": (
-                "Mozilla/5.0 (Linux; Android 11; Pixel 5) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/120.0.0.0 Mobile Safari/537.36"
-            ),
+        # Use Android YouTube Music client — bypasses "Sign in to confirm
+        # you're not a bot" that blocks web/desktop clients on datacenter IPs.
+        "extractor_args": {
+            "youtube": {
+                "player_client": ["android_music", "android"],
+            }
         },
     }
     try:
