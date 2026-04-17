@@ -88,11 +88,11 @@ def _get_stream_info(video_id: str) -> dict:
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
-        # Use Android YouTube Music client — bypasses "Sign in to confirm
-        # you're not a bot" that blocks web/desktop clients on datacenter IPs.
+        # Use iOS client — most reliable bypass for "Sign in to confirm
+        # you're not a bot" on datacenter IPs. Falls back to android.
         "extractor_args": {
             "youtube": {
-                "player_client": ["android_music", "android"],
+                "player_client": ["ios", "android"],
             }
         },
     }
